@@ -426,7 +426,9 @@ class MiniMaxH3ImageDecoder(nn.Module):
 
     Drops the 3-D encoder and `quant_conv` weights that are unused during
     text-to-image serving, applies per-channel `latents_mean`/`latents_std`
-    denormalization, decodes ImageNet-normalized RGB, and truncates to
+    denormalization, executes static overlapping tiled decoding when
+    `vae.use_tiling` is enabled (preserving `AutoencoderKLMiniMaxH3Image`
+    2D RoPE coordinate scaling), and truncates ImageNet-normalized RGB to
     contiguous `uint8[H, W, 3]` (for batch 1 when `squeeze_batch=True`) or
     `uint8[B, H, W, 3]`.
     """
@@ -440,10 +442,13 @@ class MiniMaxH3ImageDecoder(nn.Module):
         pixel_mean: tuple[float, float, float] = IMAGENET_PIXEL_MEAN,
         pixel_std: tuple[float, float, float] = IMAGENET_PIXEL_STD,
         squeeze_batch: bool = True,
+        tile_decode_batch_size: int = 32,
     ) -> None:
         super().__init__()
         if width % CANVAS_MULTIPLE or height % CANVAS_MULTIPLE:
             raise ValueError(f"canvas {width}x{height} must be divisible by {CANVAS_MULTIPLE}")
+        if tile_decode_batch_size <= 0:
+            raise ValueError(f"tile_decode_batch_size must be positive, got {tile_decode_batch_size}")
         self.spatial_compression_ratio = int(vae.spatial_compression_ratio)
         self.latent_channels = int(vae.config.latent_channels)
         self.latent_height = height // self.spatial_compression_ratio
@@ -451,6 +456,18 @@ class MiniMaxH3ImageDecoder(nn.Module):
         self.pixel_mean = pixel_mean
         self.pixel_std = pixel_std
         self.squeeze_batch = squeeze_batch
+        self.use_tiling = bool(vae.use_tiling)
+        self.tile_decode_batch_size = int(tile_decode_batch_size)
+        # Precompute static tile geometry matching AutoencoderKLMiniMaxH3Image._decode.
+        # MiniMaxH3ImageViTDecoder2d normalizes RoPE coordinates to [-1, 1] per call,
+        # so untiled high-resolution decodes compress coordinate spacing relative to
+        # the 256x256 tile scale.
+        self._tile_y_indices, self._tile_y_lengths, self._tile_y_overlaps = vae._split_tiles(
+            height, int(vae.tile_sample_min_height), int(vae.tile_sample_min_overlap_height)
+        )
+        self._tile_x_indices, self._tile_x_lengths, self._tile_x_overlaps = vae._split_tiles(
+            width, int(vae.tile_sample_min_width), int(vae.tile_sample_min_overlap_width)
+        )
 
         # Keep only the decoder path; discard encoder and quant_conv.
         self.post_quant_conv = vae.post_quant_conv
@@ -477,6 +494,7 @@ class MiniMaxH3ImageDecoder(nn.Module):
         dtype: torch.dtype = torch.bfloat16,
         device: torch.device | str | None = None,
         squeeze_batch: bool = True,
+        tile_decode_batch_size: int = 32,
     ) -> MiniMaxH3ImageDecoder:
         """Load `AutoencoderKLMiniMaxH3Image` from `vae_diffusers` and drop encoder weights."""
         vae = AutoencoderKLMiniMaxH3Image.from_pretrained(
@@ -484,12 +502,62 @@ class MiniMaxH3ImageDecoder(nn.Module):
             subfolder=subfolder,
             torch_dtype=dtype,
         )
-        wrapper = cls(vae, width=width, height=height, squeeze_batch=squeeze_batch)
+        wrapper = cls(
+            vae,
+            width=width,
+            height=height,
+            squeeze_batch=squeeze_batch,
+            tile_decode_batch_size=tile_decode_batch_size,
+        )
         del vae
         wrapper.eval()
         if device is not None:
             wrapper.to(device)
         return wrapper
+
+    @staticmethod
+    def _blend(a: torch.Tensor, b: torch.Tensor, blend_extent: int, dim: int) -> torch.Tensor:
+        blend_extent = min(a.shape[dim], b.shape[dim], blend_extent)
+        positions = torch.arange(blend_extent, device=b.device, dtype=b.dtype)
+        shape = [1] * a.ndim
+        shape[dim] = blend_extent
+        weight_a = (1 - positions / blend_extent).view(shape)
+        weight_b = (positions / blend_extent).view(shape)
+
+        slice_a = [slice(None)] * a.ndim
+        slice_a[dim] = slice(-blend_extent, None)
+        slice_b = [slice(None)] * b.ndim
+        slice_b[dim] = slice(0, blend_extent)
+        blended = a[tuple(slice_a)] * weight_a + b[tuple(slice_b)] * weight_b
+
+        if blend_extent == b.shape[dim]:
+            return blended
+        slice_rest = [slice(None)] * b.ndim
+        slice_rest[dim] = slice(blend_extent, None)
+        return torch.cat([blended, b[tuple(slice_rest)]], dim=dim)
+
+    @classmethod
+    def _stitch_tiles(
+        cls,
+        tiles: list[list[torch.Tensor]],
+        height_overlaps: list[int],
+        width_overlaps: list[int],
+    ) -> torch.Tensor:
+        result_rows = []
+        for i, row in enumerate(tiles):
+            result_row = []
+            for j, tile in enumerate(row):
+                if i > 0:
+                    tile = cls._blend(tiles[i - 1][j], tile, height_overlaps[i - 1], dim=-2)
+                if j > 0:
+                    tile = cls._blend(row[j - 1], tile, width_overlaps[j - 1], dim=-1)
+                if i < len(tiles) - 1:
+                    tile = tile[..., : -height_overlaps[i], :]
+                if j < len(row) - 1:
+                    tile = tile[..., :, : -width_overlaps[j]]
+                result_row.append(tile)
+            result_rows.append(torch.cat(result_row, dim=-1))
+        return torch.cat(result_rows, dim=-2)
 
     def forward(self, latents: torch.Tensor) -> torch.Tensor:
         """Decode packed `(B, N, 96)` or `(B, 24, H_lat, W_lat)` latents into `uint8` HWC RGB."""
@@ -505,7 +573,24 @@ class MiniMaxH3ImageDecoder(nn.Module):
 
         denorm = latents.to(torch.float32) * self.latents_std + self.latents_mean
         decode_dtype = self.post_quant_conv.weight.dtype
-        rgb = self.decoder(self.post_quant_conv(denorm.to(decode_dtype)))
+        z = denorm.to(decode_dtype)
+        if not self.use_tiling or (len(self._tile_y_indices) == 1 and len(self._tile_x_indices) == 1):
+            rgb = self.decoder(self.post_quant_conv(z))
+        else:
+            ratio = self.spatial_compression_ratio
+            tiles = [
+                z[..., i_pos // ratio : (i_pos + i_len) // ratio, j_pos // ratio : (j_pos + j_len) // ratio]
+                for i_pos, i_len in zip(self._tile_y_indices, self._tile_y_lengths)
+                for j_pos, j_len in zip(self._tile_x_indices, self._tile_x_lengths)
+            ]
+            batch_size = z.shape[0]
+            decoded: list[torch.Tensor] = []
+            for start in range(0, len(tiles), self.tile_decode_batch_size):
+                chunk = torch.cat(tiles[start : start + self.tile_decode_batch_size], dim=0)
+                decoded.extend(self.decoder(self.post_quant_conv(chunk)).split(batch_size, dim=0))
+            num_cols = len(self._tile_x_indices)
+            rows = [decoded[start : start + num_cols] for start in range(0, len(decoded), num_cols)]
+            rgb = self._stitch_tiles(rows, self._tile_y_overlaps, self._tile_x_overlaps)
         hwc = imagenet_rgb_to_uint8_hwc(rgb, mean=self.pixel_mean, std=self.pixel_std, truncate=True)
         if self.squeeze_batch and hwc.shape[0] == 1:
             return hwc.squeeze(0).contiguous()

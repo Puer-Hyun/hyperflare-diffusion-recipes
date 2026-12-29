@@ -308,6 +308,72 @@ def test_minimax_h3_image_decoder_matches_diffusers_vae():
     assert torch.equal(actual, expected)
 
 
+def test_minimax_h3_image_decoder_tiled_matches_diffusers():
+    torch.manual_seed(2)
+    vae = AutoencoderKLMiniMaxH3Image(
+        in_channels=3,
+        out_channels=3,
+        latent_channels=4,
+        block_out_channels=(8, 8),
+        layers_per_block=1,
+        spatial_downsample_factors=(2, 2),
+        temporal_downsample_factors=(1, 1),
+        norm_num_groups=4,
+        decoder_num_layers=1,
+        decoder_num_attention_heads=2,
+        decoder_attention_head_dim=16,
+        decoder_num_register_tokens=2,
+        decoder_ffn_mult=2,
+        latents_mean=[0.1, -0.2, 0.3, -0.4],
+        latents_std=[1.1, 0.9, 1.2, 0.8],
+    ).eval()
+
+    # Transformer residual scales default to zero; enable them so attention and RoPE affect output.
+    for block in vae.decoder.transformer_blocks:
+        torch.nn.init.normal_(block.scale1, std=0.5)
+        torch.nn.init.normal_(block.scale2, std=0.5)
+
+    # Spatial compression ratio = 4; 16x16 tiles with 4px overlap yield a 3x3 (9-tile) grid on 32x32.
+    vae.use_tiling = True
+    vae.tile_sample_min_height = 16
+    vae.tile_sample_min_width = 16
+    vae.tile_sample_min_overlap_height = 4
+    vae.tile_sample_min_overlap_width = 4
+    vae.tile_decode_batch_size = 1
+
+    latents_4d = torch.randn((1, 4, 8, 8), dtype=torch.float32)
+    packed = patchify_minimax_image_latents(latents_4d, patch_size=(1, 2, 2))
+    mean = torch.tensor(vae.config.latents_mean, dtype=torch.float32).view(1, -1, 1, 1)
+    std = torch.tensor(vae.config.latents_std, dtype=torch.float32).view(1, -1, 1, 1)
+    p_mean = torch.tensor(IMAGENET_PIXEL_MEAN, dtype=torch.float32).view(1, 3, 1, 1)
+    p_std = torch.tensor(IMAGENET_PIXEL_STD, dtype=torch.float32).view(1, 3, 1, 1)
+
+    def to_hwc_u8(rgb: torch.Tensor) -> torch.Tensor:
+        unit = (rgb.float() * p_std + p_mean).clamp(0.0, 1.0)
+        return (unit * 255.0).clamp(0.0, 255.0).to(torch.uint8)[0].permute(1, 2, 0).contiguous()
+
+    dec_b1 = MiniMaxH3ImageDecoder(vae, width=32, height=32, squeeze_batch=True, tile_decode_batch_size=1).eval()
+    dec_b4 = MiniMaxH3ImageDecoder(vae, width=32, height=32, squeeze_batch=True, tile_decode_batch_size=4).eval()
+    assert len(dec_b1._tile_y_indices) == 3 and len(dec_b1._tile_x_indices) == 3
+
+    with torch.no_grad():
+        actual_b1 = dec_b1(packed)
+        actual_b4 = dec_b4(packed)
+        expected_tiled = to_hwc_u8(vae.decode(latents_4d * std + mean, return_dict=False)[0])
+
+        vae.use_tiling = False
+        dec_untiled = MiniMaxH3ImageDecoder(vae, width=32, height=32, squeeze_batch=True).eval()
+        actual_untiled = dec_untiled(packed)
+        expected_untiled = to_hwc_u8(vae.decode(latents_4d * std + mean, return_dict=False)[0])
+
+    assert actual_b1.shape == (32, 32, 3) and actual_b1.dtype == torch.uint8 and actual_b1.is_contiguous()
+    assert actual_b4.shape == (32, 32, 3) and actual_b4.dtype == torch.uint8 and actual_b4.is_contiguous()
+    assert torch.equal(actual_b1, expected_tiled)
+    assert (actual_b4.int() - expected_tiled.int()).abs().max().item() <= 1
+    assert torch.equal(actual_untiled, expected_untiled)
+    assert not torch.equal(actual_b1, actual_untiled)
+
+
 def test_z_image_turbo_text_encoder_matches_qwen3_penultimate():
     cfg = Qwen3Config(
         vocab_size=64,
